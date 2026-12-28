@@ -53,6 +53,8 @@ check-entrypoint:
     python3 tests/test_makefile_testpage.py
     python3 tests/test-plugin-page.py
     bash tests/runtime-parent.sh
+    bash tests/prepare-parent.sh
+    bash tests/sbom-retry.sh
 
 fetch:
     just bst source fetch --ignore-project-source-remotes --source-remote https://cache.projectbluefin.io:11001 --deps all oci/hplip-printer-app.bst
@@ -60,8 +62,20 @@ fetch:
 # Resolve the shared printing runtime layer for the pinned junction, verify
 # its signature and stage that same digest as the OCI parent. Needs cosign,
 # skopeo and jq on the host.
+#
+# The layer is looked up, verified and copied over the network, so a failure is
+# retried twice. PARENT_RETRY_DELAY sets the seconds between attempts.
 prepare-parent:
-    bash scripts/fetch-runtime-parent.sh
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for attempt in 1 2 3; do
+        if bash scripts/fetch-runtime-parent.sh; then
+            exit 0
+        fi
+        echo "prepare-parent failed (attempt ${attempt}/3)" >&2
+        if [[ "$attempt" -lt 3 ]]; then sleep "${PARENT_RETRY_DELAY:-15}"; fi
+    done
+    exit 1
 
 build:
     just prepare-parent
@@ -178,7 +192,12 @@ sbom:
         -e REVISION="$revision" \
         "{{ bst2_image }}" \
         bash -c '
-            pip install --quiet --no-build-isolation --no-deps git+https://gitlab.com/BuildStream/buildstream-sbom.git@0706fec3bedf6f73bd9d2fed32c2aed585feef8d
+            for attempt in 1 2 3; do
+                pip install --quiet --no-build-isolation --no-deps git+https://gitlab.com/BuildStream/buildstream-sbom.git@0706fec3bedf6f73bd9d2fed32c2aed585feef8d && break
+                echo "buildstream-sbom install failed (attempt ${attempt}/3)" >&2
+                if [[ "$attempt" -eq 3 ]]; then exit 1; fi
+                sleep 5
+            done
             buildstream-sbom oci/hplip-printer-app.bst \
                 --spdx-name hplip-printer-app \
                 --spdx-namespace "https://github.com/projectbluefin/hplip-printer-app/sbom/${REVISION}" \
