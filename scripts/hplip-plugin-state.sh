@@ -298,7 +298,7 @@ step_preserve()
         # removed while we were not looking), so do not touch the plugin
         # which is installed at the moment
         log "The plugin to install ($1/plugin_tmp) is gone, leaving the installed plugin untouched."
-        rollback "$1" "$2"
+        rollback "$1" "$2" || return 1
         return 2
     fi
 
@@ -333,7 +333,7 @@ step_swap()
         # Neither the installed nor the staged plugin exist, put back what
         # was installed before the transaction
         log "Neither the plugin to install ($1/plugin_tmp) nor an installed plugin exist."
-        rollback "$1" "$2"
+        rollback "$1" "$2" || return 1
         return 2
     fi
 

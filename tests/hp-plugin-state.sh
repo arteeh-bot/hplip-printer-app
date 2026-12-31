@@ -756,6 +756,9 @@ rm -rf "$root/plugin_tmp"
 replace_mv "$root/plugin" "exit 1"
 run recover "$root" "$state"
 restore_mv
+check "recover fails when the plugin cannot be put back" 1 "$status"
+check "recover does not report success after a failed rollback" \
+    0 "$(printf '%s\n' "$out" | grep -c 'Recovered the plugin state')"
 check "the preserved plugin is kept" old "$(marker_of "$root/plugin_old")"
 check "the journal is kept for the next recovery" yes "$(present "$root/.plugin-txn")"
 run recover "$root" "$state"
