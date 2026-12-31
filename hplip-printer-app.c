@@ -1201,7 +1201,8 @@ hplip_recover_plugin(pappl_system_t *system)
 
   if (!hplip_run_plugin_state(system, "recover", plugin_dir, NULL))
     papplLog(system, PAPPL_LOGLEVEL_ERROR,
-	     "Unable to recover an interrupted installation or removal of the HPLIP plugin. Please install the plugin again in the web interface.");
+	     "Unable to recover an interrupted installation or removal of the HPLIP plugin. Check that the plugin directory is writable "
+	     "and has enough free space, then restart the printer application to retry recovery.");
 
   free(plugin_dir);
 }
