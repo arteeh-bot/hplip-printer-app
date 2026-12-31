@@ -385,6 +385,65 @@ check "no staging directory is left behind" no "$(present "$root/plugin_tmp")"
 check "the journal is removed" no "$(present "$root/.plugin-txn")"
 state_after 1 3.23.8 "after rolling a preserved transaction back"
 
+# A restore which fails part of the way leaves the old plugin in place with
+# the journal still there. The retry must finish the restore, and not take
+# the old plugin for a new one which only needs to be registered.
+
+# restore_ready - an upgrade whose staged plugin vanished after the installed
+#     one was preserved, so that "recover" has to restore it
+restore_ready()
+{
+    upgrade_ready
+    run begin "$root" "$state" install 3.23.12
+    run step "$root" "$state"
+    rm -rf "$root/plugin_tmp"
+}
+
+# retry_restores <what> - a second "recover" completes the restore
+retry_restores()
+{
+    run recover "$root" "$state"
+    check "$1: the retry succeeds" 0 "$status"
+    check "$1: the old plugin is active" old "$(marker_of "$root/plugin")"
+    check "$1: the journal is removed" no "$(present "$root/.plugin-txn")"
+    state_after 1 3.23.8 "$1"
+}
+
+echo "# A restore which cannot write the state file is retried as a restore"
+if [ "$(id -u)" = 0 ]; then
+    echo "# skipped: running as root, a read-only directory is still writable"
+else
+    restore_ready
+    chmod 555 "$state"
+    run recover "$root" "$state"
+    chmod 755 "$state"
+    check "recover fails when the state file cannot be written" 1 "$status"
+    check "the old plugin is already put back" old "$(marker_of "$root/plugin")"
+    retry_restores "after a failed state write"
+fi
+
+echo "# A restore which cannot remove the journal is retried as a restore"
+restore_ready
+# An "rm" which refuses to remove the journal and nothing else
+mkdir "$work/bin"
+cat > "$work/bin/rm" <<EOF
+#!/bin/sh
+for arg; do
+    case "\$arg" in
+        */.plugin-txn) exit 1 ;;
+    esac
+done
+exec "$(command -v rm)" "\$@"
+EOF
+chmod 755 "$work/bin/rm"
+saved_path=$PATH
+PATH=$work/bin:$PATH
+run recover "$root" "$state"
+PATH=$saved_path
+check "recover fails when the journal cannot be removed" 1 "$status"
+check "the journal is kept" yes "$(present "$root/.plugin-txn")"
+retry_restores "after a failed journal removal"
+
 echo "# A rollback restores a state file which the application did not write"
 start_case
 make_plugin "$root" plugin old

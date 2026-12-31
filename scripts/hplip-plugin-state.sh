@@ -47,6 +47,11 @@
 #  swapped     "plugin_tmp" renamed to "plugin"   (install only)
 #  registered  "hplip.state" written for the new plugin
 #
+# A transaction which cannot be finished moves to the phase "rolling-back"
+# before the previous plugin is put back. From then on "recover" only
+# completes the restore, as the directories of a partly restored plugin
+# look like those of a finished swap.
+#
 # Afterwards the journal is removed and "plugin_old" deleted ("commit").
 # Because the phases are only ever left behind in a state which the next
 # run can recognize from the directories alone, no step needs to read back
@@ -380,6 +385,11 @@ rollback()
 {
     log "Rolling the interrupted plugin transaction back."
 
+    # Record the decision before anything is moved: once "plugin_old" is
+    # renamed back, a later run could take it for the new plugin and
+    # register the new version for it
+    journal_set "$1" rolling-back || return 1
+
     if [ ! -e "$1/plugin" ] && [ -e "$1/plugin_old" ]; then
         # The one and only copy of the previously installed plugin
         mv "$1/plugin_old" "$1/plugin" || return 1
@@ -430,6 +440,10 @@ do_step()
         remove:prepared)   step_preserve "$1" "$2" ;;
         remove:preserved)  step_register "$1" "$2" ;;
         *:registered)      step_commit "$1" "$2" ;;
+        *:rolling-back)
+            rollback "$1" "$2" || return 1
+            return 2
+            ;;
         *)
             log "Unknown plugin transaction state \"$_ds_op:$_ds_phase\" in $1."
             return 1
