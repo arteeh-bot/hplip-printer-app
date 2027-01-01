@@ -6,6 +6,8 @@ sources:
     url: salsa:printing-team/hplip.v2.git
     track: debian/*
     # Keep # source-tag immediately above ref for Renovate and registry-actions.yml.
+    # 0008 is a local fix; drop it once upstream sizes the black row buffer for
+    # the whole bytes that Job::unpackBits writes.
     # Drop patches/oci-hplip/0003-backport-3.26.6-security-fixes.patch and
     # patches/oci-hplip/0004-backport-3.26.10-security-fixes.patch once Debian
     # tags debian/3.26.10+dfsg0-1 or later (drop 0003 if Debian tags 3.26.6 first).
