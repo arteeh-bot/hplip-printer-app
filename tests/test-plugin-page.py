@@ -69,6 +69,129 @@ int main(int argc, char **argv) {
                                 self.assertEqual('value="remove-plugin"' in html,
                                                  bool(oci and status != 0))
 
+    def test_startup_update_retries(self):
+        source = (ROOT / "hplip-printer-app.c").read_text()
+        helpers = source[source.index("// Called with plugin_install_mutex held."):]
+        helpers = helpers.split("// 'hplip_plugin_support()'", 1)[0]
+        startup = source[source.index("void\nhplip_plugin_support(void *data)"):]
+        startup = startup.split("// The plugin page is an admin form", 1)[0]
+        harness = r'''
+#include <assert.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int pappl_system_t;
+typedef int pr_printer_app_global_data_t;
+typedef enum { HPLIP_PLUGIN_NOT_INSTALLED, HPLIP_PLUGIN_INSTALLED,
+               HPLIP_PLUGIN_OUTDATED } hplip_plugin_status_t;
+#define HPLIP_CAN_INSTALL_PLUGIN 1
+#define papplLog(system, ...) ((void)(system))
+#define prGetSystem(data) (data)
+static pthread_mutex_t plugin_install_mutex = PTHREAD_MUTEX_INITIALIZER;
+static bool plugin_license_pending;
+static hplip_plugin_status_t status = HPLIP_PLUGIN_OUTDATED;
+static int downloads, installs, waits, detached;
+static const char *scenario;
+static void *(*worker)(void *);
+
+static hplip_plugin_status_t hplip_plugin_status(pappl_system_t *system) {
+  if (!system)
+    assert(pthread_mutex_trylock(&plugin_install_mutex) != 0);
+  return status;
+}
+
+static char *hplip_download_plugin(pappl_system_t *system, char *error, size_t size) {
+  (void)system; (void)error; (void)size;
+  assert(pthread_mutex_trylock(&plugin_install_mutex) != 0);
+  downloads++;
+  if (downloads == 1 && strcmp(scenario, "install-fails"))
+    return NULL;
+  if (!strcmp(scenario, "backoff") && downloads < 6)
+    return NULL;
+  return malloc(1);
+}
+
+static bool hplip_install_plugin(pappl_system_t *system, const char *dir) {
+  (void)system; (void)dir;
+  assert(pthread_mutex_trylock(&plugin_install_mutex) != 0);
+  installs++;
+  return !strstr(scenario, "fails");
+}
+
+// Capture the worker so the test can run it deterministically after startup.
+static int capture_thread(pthread_t *thread, const pthread_attr_t *attr,
+                          void *(*run)(void *), void *data) {
+  (void)attr;
+  assert(!worker && !data);
+  worker = run;
+  *thread = pthread_self();
+  return 0;
+}
+
+static int detach_thread(pthread_t thread) {
+  assert(pthread_equal(thread, pthread_self()));
+  detached++;
+  return 0;
+}
+
+static unsigned simulate_wait(unsigned seconds) {
+  const unsigned expected[] = {60, 300, 900, 3600, 3600};
+  assert(waits < 5 && seconds == expected[waits++]);
+  assert(pthread_mutex_trylock(&plugin_install_mutex) == 0);
+  if (!strcmp(scenario, "removed"))
+    status = HPLIP_PLUGIN_NOT_INSTALLED;
+  if (!strcmp(scenario, "updated"))
+    status = HPLIP_PLUGIN_INSTALLED;
+  if (!strcmp(scenario, "license"))
+    plugin_license_pending = waits == 1;
+  pthread_mutex_unlock(&plugin_install_mutex);
+  return 0;
+}
+
+#define pthread_create capture_thread
+#define pthread_detach detach_thread
+#define sleep simulate_wait
+''' + helpers + startup + r'''
+}
+
+int main(int argc, char **argv) {
+  assert(argc == 5);
+  scenario = argv[1];
+  pappl_system_t system = 0;
+  hplip_plugin_support(&system);
+  assert(downloads == 1 && waits == 0);
+  assert(detached == (worker != NULL));
+  if (worker)
+    worker(NULL);
+  assert(downloads == atoi(argv[2]));
+  assert(installs == atoi(argv[3]));
+  assert(waits == atoi(argv[4]));
+  return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="hp-plugin-retry-") as temp:
+            path = Path(temp)
+            (path / "retry.c").write_text(harness)
+            subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
+                "-std=c99", "-Wall", "-Wextra", "-Werror", "-pthread",
+                str(path / "retry.c"), "-o", str(path / "retry"),
+            ], check=True)
+            for case in (
+                # Scenario, downloads, installations, waits
+                ("reconnected", 2, 1, 1),
+                ("removed", 1, 0, 1),
+                ("updated", 1, 0, 1),
+                ("install-fails", 1, 1, 0),
+                ("retry-install-fails", 2, 1, 1),
+                ("license", 2, 1, 2),
+                ("backoff", 6, 1, 5),
+            ):
+                with self.subTest(scenario=case[0]):
+                    subprocess.run([str(path / "retry"), *map(str, case)],
+                                   check=True, timeout=5)
+
     def test_failed_download_keeps_its_reason(self):
         source = (ROOT / "hplip-printer-app.c").read_text()
         # Compile the actual install action with substitutes for the download
@@ -82,12 +205,14 @@ int main(int argc, char **argv) {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdbool.h>
 #define HPLIP_PLUGIN_NOT_INSTALLED 0
 #define HPLIP_PLUGIN_INSTALLED 1
 #define HPLIP_PLUGIN_OUTDATED 2
 #define HPLIP_CAN_INSTALL_PLUGIN 1
 #define papplLog(...) ((void)0)
 #define pthread_mutex_trylock(mutex) 0
+static bool plugin_license_pending;
 static int download_ok, installs;
 static char dir[] = "/plugin-dir";
 static char *hplip_download_plugin(void *system, char *error, size_t size) {
@@ -114,6 +239,8 @@ int main(int argc, char **argv) {
 '''
         harness += action + r'''
   (void)system;
+  if (plugin_license_pending != !strcmp(status, "Plugin downloaded."))
+    return 1;
   printf("%d %s", installs, status);
   return 0;
 }
