@@ -24,6 +24,7 @@
 #include <sys/types.h>
 #include <dirent.h>
 #include <pthread.h>
+#include <unistd.h>
 #include <fcntl.h>
 #include "hplip-plugin-verify.h"
 #include "hplip-plugin-arch.h"
@@ -109,6 +110,8 @@
 // state instead of overlapping the mutation. The startup auto-update uses
 // the blocking pthread_mutex_lock().
 static pthread_mutex_t plugin_install_mutex = PTHREAD_MUTEX_INITIALIZER;
+// Protected by plugin_install_mutex, including between license page requests.
+static bool plugin_license_pending;
 
 
 //
@@ -1309,6 +1312,7 @@ hplip_web_plugin(
 	  snprintf(errmsg, sizeof(errmsg),
 		   "the Printer Application is not running as root, so it cannot install the plugin");
 	}
+	plugin_license_pending = plugin_dir != NULL;
 	if (plugin_dir)
 	  // Succeeded, set status so that if no installation follows now
 	  // we get onto the license page (if plugin_status ==
@@ -1333,6 +1337,7 @@ hplip_web_plugin(
 	    (plugin_status == HPLIP_PLUGIN_OUTDATED ||
 	     !strcmp(action, "install-plugin-yes")))))
       {
+	plugin_license_pending = false;
 	// Install the plugin
 	// If failed, get back to plugin status page
 	status = "Plugin installation failed.";
@@ -1439,6 +1444,7 @@ hplip_web_plugin(
 	  }
 	}
 	// Set status to get back onto plugin status page
+	plugin_license_pending = false;
 	status = "License declined, plugin not installed.";
       }
     }
@@ -1729,6 +1735,80 @@ hplip_web_plugin(
 }
 
 
+// Called with plugin_install_mutex held. Only a failed download merits
+// another attempt. An installation failure needs local intervention.
+static bool
+hplip_update_plugin(pappl_system_t *system)
+{
+  char errmsg[512] = "";
+  char *plugin_dir;
+
+  papplLog(system, PAPPL_LOGLEVEL_DEBUG,
+           "Updating an already installed proprietary plugin ...");
+  plugin_dir = hplip_download_plugin(system, errmsg, sizeof(errmsg));
+  if (!plugin_dir)
+  {
+    papplLog(system, PAPPL_LOGLEVEL_ERROR,
+             "Unable to download plugin: %s", errmsg);
+    return true;
+  }
+
+  papplLog(system, PAPPL_LOGLEVEL_DEBUG, "Plugin downloaded to %s", plugin_dir);
+  if (hplip_install_plugin(system, plugin_dir))
+    papplLog(system, PAPPL_LOGLEVEL_DEBUG, "Plugin installed.");
+  else
+    papplLog(system, PAPPL_LOGLEVEL_ERROR, "Plugin installation failed.");
+
+  free(plugin_dir);
+  return false;
+}
+
+
+// The detached worker can outlive the PAPPL system during shutdown. The
+// plugin helpers only use system for logging. PAPPL logs warnings and errors
+// to stderr with a NULL system.
+static void *
+hplip_retry_plugin(void *data)
+{
+  static const unsigned delays[] = { 60, 300, 900, 3600 };
+  size_t index = 0;
+  bool retry = true;
+
+  (void)data;
+  while (retry)
+  {
+    unsigned remaining = delays[index];
+    while (remaining)
+      remaining = sleep(remaining);
+
+    pthread_mutex_lock(&plugin_install_mutex);
+    if (hplip_plugin_status(NULL) != HPLIP_PLUGIN_OUTDATED)
+      retry = false;
+    else if (!plugin_license_pending)
+      retry = hplip_update_plugin(NULL);
+    pthread_mutex_unlock(&plugin_install_mutex);
+
+    if (index + 1 < sizeof(delays) / sizeof(delays[0]))
+      index ++;
+  }
+  return NULL;
+}
+
+
+static void
+hplip_start_plugin_retry(pappl_system_t *system)
+{
+  pthread_t thread;
+  int error = pthread_create(&thread, NULL, hplip_retry_plugin, NULL);
+
+  if (error)
+    papplLog(system, PAPPL_LOGLEVEL_ERROR,
+             "Unable to start plugin download retry: %s", strerror(error));
+  else
+    pthread_detach(thread);
+}
+
+
 //
 // 'hplip_plugin_support()' - Callback function for the system
 //                            setup. It updates an already installed
@@ -1756,8 +1836,6 @@ hplip_plugin_support(void *data)
     (pr_printer_app_global_data_t *)data;
   pappl_system_t   *system = prGetSystem(global_data);
   hplip_plugin_status_t plugin_status;
-  char             *plugin_dir;
-  char             errmsg[512] = "";
 
 
 #if defined(SNAP) || HPLIP_OCI
@@ -1788,28 +1866,8 @@ hplip_plugin_support(void *data)
       // hplip_web_plugin). The startup auto-update blocks until the lock
       // is free.
       pthread_mutex_lock(&plugin_install_mutex);
-      papplLog(system, PAPPL_LOGLEVEL_DEBUG,
-	       "Updating an already installed proprietary plugin ...");
-      if ((plugin_dir = hplip_download_plugin(system, errmsg,
-					      sizeof(errmsg))) == NULL)
-      {
-	papplLog(system, PAPPL_LOGLEVEL_ERROR,
-		 "Unable to download plugin: %s", errmsg);
-      }
-      else
-      {
-	papplLog(system, PAPPL_LOGLEVEL_DEBUG,
-		 "Plugin downloaded to %s", plugin_dir);
-
-	if (hplip_install_plugin(system, plugin_dir))
-	  papplLog(system, PAPPL_LOGLEVEL_DEBUG,
-		   "Plugin installed.");
-	else
-	  papplLog(system, PAPPL_LOGLEVEL_ERROR,
-		   "Plugin installation failed.");
-
-	free(plugin_dir);
-      }
+      if (hplip_update_plugin(system))
+        hplip_start_plugin_retry(system);
       pthread_mutex_unlock(&plugin_install_mutex);
     }
   }
